@@ -6,6 +6,8 @@ metadata:
   namespace: wirekube-system
   labels:
     app: wirekube-agent
+    app.kubernetes.io/name: wirekube-agent
+    app.kubernetes.io/component: agent
 spec:
   selector:
     matchLabels:
@@ -18,6 +20,8 @@ spec:
     metadata:
       labels:
         app: wirekube-agent
+        app.kubernetes.io/name: wirekube-agent
+        app.kubernetes.io/component: agent
     spec:
       serviceAccountName: wirekube-agent
       hostNetwork: true
@@ -25,6 +29,21 @@ spec:
       priorityClassName: system-node-critical
       tolerations:
         - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: wirekube.io/proxy-node
+                    operator: NotIn
+                    values:
+                      - "true"
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: wirekube-agent-proxy
+              topologyKey: kubernetes.io/hostname
       terminationGracePeriodSeconds: 30
       containers:
         - name: agent
@@ -47,11 +66,15 @@ spec:
                   fieldPath: metadata.namespace
             - name: WIREKUBE_INTERFACE
               value: "wire_kube"
-            # Uncomment and set for EKS Hybrid Nodes:
-            # - name: KUBERNETES_SERVICE_HOST
-            #   value: "YOUR_EKS_API_ENDPOINT"
-            # - name: KUBERNETES_SERVICE_PORT
-            #   value: "443"
+            # Do not put HTTP_PROXY/HTTPS_PROXY here for clusters where only a
+            # subset of nodes needs egress proxying. Label those nodes with
+            # wirekube.io/proxy-node=true and deploy the dedicated proxy-node
+            # example manifest instead.
+            #
+            # Bootstrap-only Kubernetes API override for nodes that cannot reach
+            # the in-cluster Service IP before WireKube routes exist:
+            # - name: WIREKUBE_KUBE_APISERVER
+            #   value: "https://YOUR_KUBE_APISERVER_ENDPOINT"
           securityContext:
             # privileged is required to open /dev/net/tun on Ubuntu 24.04+
             # hosts where containerd's default device cgroup denies TUN
