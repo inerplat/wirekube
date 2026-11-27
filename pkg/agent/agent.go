@@ -1076,7 +1076,7 @@ func (a *Agent) sync(ctx context.Context) error {
 		// NAT-mapped source port drifts and writing a stale value clobbers
 		// wireguard-go's roamed endpoint.
 		peerIsSymmetric := p.Status.NATType == "symmetric"
-		forceForProbe := a.directProbing[p.Name] && (!peerIsSymmetric || !a.probeForced[p.Name])
+		forceForProbe := forceEndpointForProbe(a.directProbing[p.Name], peerIsSymmetric, a.probeForced[p.Name])
 		if forceForProbe && peerIsSymmetric {
 			a.probeForced[p.Name] = true
 		}
@@ -3136,4 +3136,15 @@ func roamedDirectEndpoint(recorded, actual string) string {
 		return ""
 	}
 	return actual
+}
+
+// forceEndpointForProbe reports whether this sync tick may force the
+// advertised endpoint onto the device. Only an active probe may: outside one
+// the device keeps whatever endpoint it roamed to (a NAT does not preserve
+// ports for "cone" peers either), and forcing the advertised value on every
+// tick blacked out the path until the peer sent something that roamed it
+// back. A symmetric peer is probed once per probe session, not on every tick;
+// a cone peer is re-forced for the length of the probe.
+func forceEndpointForProbe(probing, symmetric, alreadyForced bool) bool {
+	return probing && (!symmetric || !alreadyForced)
 }

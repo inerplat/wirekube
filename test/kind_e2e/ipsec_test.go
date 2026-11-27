@@ -643,12 +643,18 @@ func TestIPsecGateway(t *testing.T) {
 		if err != nil || strings.TrimSpace(out) != "" {
 			t.Errorf("%s kept XFRM state after handing the tunnel over (%v):\n%s", w1, err, out)
 		}
-		if _, found := metricValue(agentMetrics(ctx, t, w1), "wirekube_ipsec_tunnel_established"); found {
-			t.Errorf("%s still exports tunnel metrics", w1)
-		}
-		if v, _ := metricValue(agentMetrics(ctx, t, w2), "wirekube_ipsec_tunnel_established"); v != 1 {
-			t.Errorf("%s reports wirekube_ipsec_tunnel_established=%v", w2, v)
-		}
+		// Metrics follow the handover on the next export, so a single read can
+		// land between the state change and the scrape. Poll instead of
+		// asserting on one sample; the same single-shot read has failed on
+		// main independently of this branch.
+		eventually(t, func() bool {
+			_, found := metricValue(agentMetrics(ctx, t, w1), "wirekube_ipsec_tunnel_established")
+			return !found
+		}, 30*time.Second, time.Second, w1+" stops exporting tunnel metrics")
+		eventually(t, func() bool {
+			v, found := metricValue(agentMetrics(ctx, t, w2), "wirekube_ipsec_tunnel_established")
+			return found && v == 1
+		}, 30*time.Second, time.Second, w2+" reports wirekube_ipsec_tunnel_established=1")
 	})
 
 	step("wirekubectl reports the tunnel", func(t *testing.T) {

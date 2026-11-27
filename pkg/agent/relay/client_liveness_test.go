@@ -3,6 +3,7 @@ package relay
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -176,5 +177,44 @@ func TestReadLoopOnReplacedConnectionLeavesReplacementAlone(t *testing.T) {
 	case <-c.reconnectCh:
 		t.Fatal("the stale read loop woke the reconnect loop")
 	default:
+	}
+}
+
+// A loop scoped to a connection that has been replaced must not write to — or
+// tear down — the replacement installed by a reconnect.
+func TestSendFrameForSkipsReplacedConnection(t *testing.T) {
+	oldServer, oldClient := net.Pipe()
+	defer oldServer.Close()
+	defer oldClient.Close()
+	newServer, newClient := net.Pipe()
+	defer newServer.Close()
+	defer newClient.Close()
+
+	c := NewClient("pipe", [32]byte{}, 0)
+	c.conn = newClient
+	c.writer = bufio.NewWriterSize(newClient, 64*1024)
+	c.connected.Store(true)
+
+	if err := c.sendFrameFor(oldClient, relayproto.MakeKeepaliveFrame()); !errors.Is(err, errStaleConn) {
+		t.Fatalf("sendFrameFor(stale) = %v, want errStaleConn", err)
+	}
+	// Nothing may have reached the replacement.
+	_ = newServer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := newServer.Read(make([]byte, 64)); err == nil {
+		t.Fatal("stale loop wrote to the replacement connection")
+	}
+	if !c.IsConnected() {
+		t.Fatal("a skipped stale write changed the connection state")
+	}
+
+	// A write scoped to the current connection still goes through.
+	_ = newServer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	done := make(chan error, 1)
+	go func() { done <- c.sendFrameFor(newClient, relayproto.MakeKeepaliveFrame()) }()
+	if _, err := newServer.Read(make([]byte, 64)); err != nil {
+		t.Fatalf("current write: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("current write returned %v", err)
 	}
 }

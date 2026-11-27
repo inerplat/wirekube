@@ -72,7 +72,7 @@ var (
 	peerRelayCopyLimited = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: "wirekube",
 		Name:      "peer_relay_copy_limited_total",
-		Help:      "Dual-send packets to the peer whose relay copy was withheld by the per-peer copy budget (they still went direct). A climbing value means dual-send wanted more relay bandwidth than the budget allows.",
+		Help:      "Dual-send packets to the peer whose relay copy was withheld by the per-peer copy budget. They were written to the direct leg, but delivery is not guaranteed when that leg is unproven (one-way loss or MTU blackhole). A climbing value means dual-send wanted more relay bandwidth than the budget allows.",
 	}, []string{"source", "peer"})
 
 	peerHeartbeatPongs = promauto.NewGaugeVec(prometheus.GaugeOpts{

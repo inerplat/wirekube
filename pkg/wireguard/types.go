@@ -34,9 +34,10 @@ type PathStats struct {
 	SentDirectOnly uint64
 	SentDual       uint64
 	SentRelayOnly  uint64
-	// SentCopyLimited counts dual-send packets that went direct-only because
-	// the relay-copy byte budget was spent. They are included in
-	// SentDirectOnly.
+	// SentCopyLimited counts dual-send packets whose relay copy was withheld
+	// by the byte budget. They were written to the direct leg and are
+	// included in SentDirectOnly; delivery is not guaranteed when that leg is
+	// unproven (one-way loss or MTU blackhole).
 	SentCopyLimited uint64
 	PingsSent       uint64
 	PongsRecv       uint64

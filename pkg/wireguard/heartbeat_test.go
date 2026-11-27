@@ -1009,3 +1009,33 @@ func TestSendLegCountersFollowWriteResults(t *testing.T) {
 			after.SentDual-before.SentDual, after.SentRelayOnly-before.SentRelayOnly)
 	}
 }
+
+// The forward-stale latch is a verdict on the direct leg, not on the relay
+// transport: it must clear when pongs recover even if no relay is configured,
+// or peer_forward_stale sticks at 1 after the relay goes away.
+func TestForwardStaleClearsWithoutRelay(t *testing.T) {
+	clock := newFakeClock()
+	a := newHBPeer(t, clock, false)
+	other := newHBPeer(t, clock, false)
+	pp := a.know(t, other, PathModeDirect, clock)
+	pp.forwardStale.Store(true)
+	pp.lastPongNs.Store(clock.Now()) // fresh pong: forward is proven again
+	a.tick(t)
+	if pp.forwardStale.Load() {
+		t.Fatal("forward-stale latch stayed set without a relay transport")
+	}
+}
+
+// A peer demoted to relay-only has no direct forward path to judge; a latch
+// taken before the demotion must not keep the gauge at 1.
+func TestForwardStaleClearsInRelayMode(t *testing.T) {
+	clock := newFakeClock()
+	a := newHBPeer(t, clock, true)
+	other := newHBPeer(t, clock, true)
+	pp := a.know(t, other, PathModeRelay, clock)
+	pp.forwardStale.Store(true)
+	a.tick(t)
+	if pp.forwardStale.Load() {
+		t.Fatal("forward-stale latch stayed set in relay mode")
+	}
+}
