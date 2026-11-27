@@ -3,6 +3,7 @@ package relay
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -130,6 +131,11 @@ const dialTimeout = 10 * time.Second
 // the keepalive, every other relay sender and signalReconnect — which needs
 // the same mutex — until the server's RST happens to arrive.
 var relayWriteTimeout = 10 * time.Second
+
+// errStaleConn reports that a write was skipped because the connection it was
+// intended for has already been replaced by a reconnect. Callers that tie work
+// to a specific connection generation treat it as a no-op.
+var errStaleConn = errors.New("relay: connection replaced")
 
 // relayKeepaliveInterval is how often the client sends a keepalive, which the
 // relay echoes. relayRxTimeout is how long the connection may then deliver
@@ -265,9 +271,13 @@ func (c *Client) readLoop(ctx context.Context) {
 				log.Printf("relay-client: bad relay probe frame: %v", err)
 				continue
 			}
-			if err := c.sendFrame(relayproto.MakeRelayProbeFrame(token)); err != nil {
-				// sendFrame already dropped the connection it failed on.
-				log.Printf("relay-client: relay probe response failed: %v", err)
+			if err := c.sendFrameFor(conn, relayproto.MakeRelayProbeFrame(token)); err != nil {
+				// The connection that carried the probe may already have been
+				// replaced; the response has nowhere to go and the replacement
+				// must not be disturbed.
+				if !errors.Is(err, errStaleConn) {
+					log.Printf("relay-client: relay probe response failed: %v", err)
+				}
 				return
 			}
 
@@ -324,7 +334,7 @@ func (c *Client) keepaliveLoop(ctx context.Context, forConn net.Conn) {
 					return
 				}
 			}
-			if err := c.sendFrame(relayproto.MakeKeepaliveFrame()); err != nil {
+			if err := c.sendFrameFor(forConn, relayproto.MakeKeepaliveFrame()); err != nil {
 				return
 			}
 		}
@@ -402,19 +412,31 @@ func (c *Client) reconnectLoop(ctx context.Context) {
 	}
 }
 
-// sendFrame writes one frame to the current relay connection. The write is
+// sendFrame writes one frame to the current relay connection.
+func (c *Client) sendFrame(frame relayproto.Frame) error {
+	return c.sendFrameFor(nil, frame)
+}
+
+// sendFrameFor writes one frame to the current relay connection. When expected
+// is non-nil the write only happens while that connection is still the
+// client's current one, so a loop that outlived its connection cannot write
+// to — or tear down — the replacement a reconnect installed. The write is
 // bounded by relayWriteTimeout so a stalled socket cannot hold c.mu — and
 // every other relay sender queued behind it — indefinitely. A failed write
 // tears the connection down for the reconnect loop: bufio's error is sticky
 // and a timed-out batch may have left a partial frame on the wire, so the
 // stream cannot be trusted again.
-func (c *Client) sendFrame(frame relayproto.Frame) error {
+func (c *Client) sendFrameFor(expected net.Conn, frame relayproto.Frame) error {
 	c.mu.Lock()
 	if c.writer == nil {
 		c.mu.Unlock()
 		return fmt.Errorf("not connected")
 	}
 	conn := c.conn
+	if expected != nil && conn != expected {
+		c.mu.Unlock()
+		return errStaleConn
+	}
 	if conn != nil {
 		_ = conn.SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 	}

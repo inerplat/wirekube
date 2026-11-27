@@ -23,3 +23,26 @@ func TestRoamedDirectEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestForceEndpointForProbe(t *testing.T) {
+	cases := []struct {
+		name                            string
+		probing, symmetric, alreadyDone bool
+		want                            bool
+	}{
+		{"idle tick never forces", false, false, false, false},
+		{"idle symmetric tick never forces", false, true, false, false},
+		{"cone probe forces", true, false, false, true},
+		{"cone probe keeps forcing for the session", true, false, true, true},
+		{"symmetric peer forces on the first probe", true, true, false, true},
+		{"symmetric peer is not re-forced", true, true, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := forceEndpointForProbe(tc.probing, tc.symmetric, tc.alreadyDone); got != tc.want {
+				t.Fatalf("forceEndpointForProbe(%v, %v, %v) = %v, want %v",
+					tc.probing, tc.symmetric, tc.alreadyDone, got, tc.want)
+			}
+		})
+	}
+}

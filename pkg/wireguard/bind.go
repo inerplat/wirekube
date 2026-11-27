@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -295,18 +296,37 @@ func (tb *tokenBucket) allowN(nowNs int64, n, rate, burst float64) bool {
 // a relay connection absorbs, and leaves handshakes and relay-only sends
 // (where the relay leg is the delivery path) untouched.
 //
+// The cap is not confined to a short "window": it applies for as long as the
+// direct leg has evidence inside dualCopyEvidenceWindowNs, which includes the
+// whole of a one-way blackout (reverse traffic keeps LastSeen fresh) and the
+// MTU veto (small pongs stay fresh while large frames die). In those states
+// the relay copy can be the only path that delivers, so copies withheld past
+// the rate are lost rather than merely redundant. The budget bounds the loop;
+// it cannot tell "the copy is insurance" from "the copy is the path". Watch
+// wirekube_peer_relay_copy_limited_total and raise or unset the rate when the
+// direct leg is unproven and carries more than the budget.
+//
 // WIREKUBE_DUAL_COPY_BYTES_PER_SEC overrides the rate; 0 removes the bound.
 var dualCopyBytesPerSec = dualCopyRateFromEnv(1 << 20)
+
+// dualCopyMinUsefulBytesPerSec is one full-size WireGuard transport frame
+// (MTU-sized, with overhead). A rate below it cannot admit a single
+// full-size copy because the bucket depth equals the rate.
+const dualCopyMinUsefulBytesPerSec = 1500
 
 // dualCopyEvidenceWindowNs is how recently the direct leg must have carried
 // evidence (a received packet or a pong) for a relay copy to count as
 // optional. Past it the direct leg is not something to rely on and the copy
 // goes out unlimited; the agent's path FSM moves such a peer to relay-only on
-// roughly the same timescale.
+// roughly the same timescale. The exemption is also what lets feedback-loop
+// traffic through when evidence ages out before demotion, so it is a
+// deliberate trade-off, not proof that the copy is required.
 const dualCopyEvidenceWindowNs = int64(30 * time.Second)
 
 // dualCopyBurstBytes is the bucket depth: one second of copies, enough for a
-// handshake-sized burst at the start of an outage.
+// handshake-sized burst at the start of an outage. Because the depth equals
+// the rate, a rate below one full-size frame can never admit such a frame;
+// dualCopyRateFromEnv warns about that setting.
 func dualCopyBurstBytes() float64 { return dualCopyBytesPerSec }
 
 func dualCopyRateFromEnv(def float64) float64 {
@@ -315,9 +335,15 @@ func dualCopyRateFromEnv(def float64) float64 {
 		return def
 	}
 	n, err := strconv.ParseFloat(v, 64)
-	if err != nil || n < 0 {
+	if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		// NaN would silently disable the bucket (NaN > 0 is false) and +Inf
+		// would make it inexhaustible, so reject both as configuration errors.
 		log.Printf("[bind] ignoring invalid WIREKUBE_DUAL_COPY_BYTES_PER_SEC=%q", v)
 		return def
+	}
+	if n > 0 && n < dualCopyMinUsefulBytesPerSec {
+		log.Printf("[bind] WIREKUBE_DUAL_COPY_BYTES_PER_SEC=%.0f is below one full-size frame (%d); relay copies of full-size packets will always be withheld",
+			n, dualCopyMinUsefulBytesPerSec)
 	}
 	return n
 }
@@ -898,9 +924,12 @@ func (b *WireKubeBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	directStale := false
 	forwardUnproven := false
 	// directRecentlyProven is whether the direct leg carried evidence within
-	// dualCopyEvidenceWindowNs. It decides if a relay copy is insurance for a
-	// leg that was just working (and may be rate-limited) or the only way the
-	// packet can arrive (and must not be).
+	// dualCopyEvidenceWindowNs. It decides whether the relay copy may be
+	// rate-limited. "Recently proven" is not the same as "currently delivers":
+	// fresh reverse traffic or fresh small pongs qualify even while the
+	// forward direction (one-way loss, MTU blackhole) is dead, and in those
+	// states the copy is the only path. See the dualCopyBytesPerSec comment
+	// for the trade-off.
 	directRecentlyProven := false
 	if mode != PathModeRelay && pp != nil {
 		evidence := pp.DirectHealth.LastSeen.Load()
@@ -1020,6 +1049,12 @@ func (b *WireKubeBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	// never have (both ends behind NAT): the mode is Warm and a direct write
 	// is attempted, but only the relay copy arrives, so withholding it drops
 	// the packet outright.
+	//
+	// The gate is evidence, not delivery: a one-way blackhole or an MTU veto
+	// keeps the direct leg's evidence fresh while its forward direction is
+	// unproven, so this can withhold the only copy that arrives. That is the
+	// deliberate cost of bounding the relay feedback loop (see
+	// dualCopyBytesPerSec); sentCopyLimited counts it.
 	limitCopies := sendDirect && sendRelay && pp != nil && len(contestedKeys) == 0 &&
 		dualCopyBytesPerSec > 0 && directRecentlyProven
 
@@ -1668,6 +1703,10 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 	b.pathTable.Range(func(key, value any) bool {
 		pp := value.(*PeerPath)
 		if pp.Mode.Load() == PathModeRelay {
+			// Forward staleness is a direct-leg verdict; clear a latch left
+			// over from before the demotion so peer_forward_stale cannot
+			// stick at 1 while the relay leg carries the peer.
+			pp.forwardStale.Store(false)
 			return true
 		}
 		k := pp.hbKey.Load()
@@ -1714,6 +1753,24 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 		pp.recordPing(txid, nowNs, uint16(frameLen), mtuProbe)
 		pp.pingsSent.Add(1)
 
+		// The forward-path verdict belongs to the direct leg, not to the relay
+		// transport: evaluate it and its transition log even when no relay is
+		// configured, or a latch taken just before the relay went away would
+		// keep peer_forward_stale at 1 after recovery.
+		pong := pp.lastPongNs.Load()
+		forwardUnproven := pong > 0 && nowNs-pong > pongStaleWindowNs
+		if forwardUnproven {
+			// Transition log for the forward probe, mirroring the MTU veto:
+			// pings left the socket for pongStaleWindowNs and nothing came
+			// back, so the peer is not receiving what we send.
+			if !pp.forwardStale.Swap(true) {
+				log.Printf("[bind] heartbeat pings unanswered for %s peer=%s — forward path unproven, dual-send until pongs resume",
+					time.Duration(nowNs-pong), shortKey(key.(string)))
+			}
+		} else {
+			pp.forwardStale.Store(false)
+		}
+
 		// Scheduler-driven safety net. Send only dual-sends and fires hints
 		// while it has traffic, but the side that most needs the relay is
 		// often the one whose data path just went idle — a server whose
@@ -1726,25 +1783,12 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 		if relay != nil {
 			lastSeen := pp.DirectHealth.LastSeen.Load()
 			rxStale := lastSeen == 0 || nowNs-lastSeen > directTrustWindowNs || pp.mtuStale.Load()
-			pong := pp.lastPongNs.Load()
-			forwardUnproven := pong > 0 && nowNs-pong > pongStaleWindowNs
 			if rxStale || forwardUnproven {
 				if raw, err := base64.StdEncoding.DecodeString(key.(string)); err == nil && len(raw) == 32 {
 					var kb [32]byte
 					copy(kb[:], raw)
 					maybeSendBimodalHint(relay, pp, kb, nowNs)
 				}
-			}
-			// Transition log for the forward probe, mirroring the MTU veto:
-			// pings left the socket for pongStaleWindowNs and nothing came
-			// back, so the peer is not receiving what we send.
-			if forwardUnproven {
-				if !pp.forwardStale.Swap(true) {
-					log.Printf("[bind] heartbeat pings unanswered for %s peer=%s — forward path unproven, dual-send until pongs resume",
-						time.Duration(nowNs-pong), shortKey(key.(string)))
-				}
-			} else {
-				pp.forwardStale.Store(false)
 			}
 		}
 		return true

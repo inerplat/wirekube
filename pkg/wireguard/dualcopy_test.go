@@ -133,6 +133,33 @@ func TestDualCopyBudgetNeverLimitsRelayOnly(t *testing.T) {
 	}
 }
 
+// The rate knob rejects values that would silently disable the bucket or make
+// it inexhaustible, and warns when a positive rate cannot admit one full-size
+// frame (the bucket depth equals the rate).
+func TestDualCopyRateFromEnv(t *testing.T) {
+	cases := []struct {
+		name, value string
+		want        float64
+	}{
+		{"unset uses default", "", 1 << 20},
+		{"valid override", "2097152", 2097152},
+		{"zero disables the bound", "0", 0},
+		{"negative rejected", "-1", 1 << 20},
+		{"NaN rejected", "NaN", 1 << 20},
+		{"+Inf rejected", "Inf", 1 << 20},
+		{"garbage rejected", "fast", 1 << 20},
+		{"sub-packet rate accepted with a warning", "1000", 1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WIREKUBE_DUAL_COPY_BYTES_PER_SEC", tc.value)
+			if got := dualCopyRateFromEnv(1 << 20); got != tc.want {
+				t.Fatalf("dualCopyRateFromEnv(%q) = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
 // Rate 0 removes the bound (the documented kill switch).
 func TestDualCopyBudgetDisabled(t *testing.T) {
 	withDualCopyRate(t, 0)
