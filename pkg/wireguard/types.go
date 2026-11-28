@@ -34,10 +34,15 @@ type PathStats struct {
 	SentDirectOnly uint64
 	SentDual       uint64
 	SentRelayOnly  uint64
-	PingsSent      uint64
-	PongsRecv      uint64
-	AuthFail       uint64
-	ReplayDrop     uint64
+	// SentCopyLimited counts dual-send packets whose relay copy was withheld
+	// by the byte budget. They were written to the direct leg and are
+	// included in SentDirectOnly; delivery is not guaranteed when that leg is
+	// unproven (one-way loss or MTU blackhole).
+	SentCopyLimited uint64
+	PingsSent       uint64
+	PongsRecv       uint64
+	AuthFail        uint64
+	ReplayDrop      uint64
 
 	LastSendNs    int64 // last Send for this peer on any leg
 	LastPongNs    int64 // last heartbeat pong (small or MTU probe)
@@ -45,4 +50,6 @@ type PathStats struct {
 	RTTNs         int64 // round trip measured by the last pong
 
 	MTUStale bool // MTU probes unanswered while small pongs are fresh; forces dual-send
+
+	ForwardStale bool // pings unanswered (no pong) past pongStaleWindowNs; forces dual-send
 }
