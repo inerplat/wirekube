@@ -36,6 +36,7 @@ wirekube-agent --node-name <name> [flags]
 | `WIREKUBE_INTERFACE` | Override WireGuard interface name | From WireKubeMesh |
 | `WIREKUBE_KUBE_APISERVER` | Bootstrap Kubernetes API server URL | Set by `install` from `--agent-apiserver` or the kubeconfig server; in-cluster configuration when neither is usable |
 | `WIREKUBE_RELAY_PROXY` | Relay proxy policy (`environment` or `disabled`) | `disabled` |
+| `WIREKUBE_DUAL_COPY_BYTES_PER_SEC` | Per-peer rate cap, in bytes/s, on relay copies of dual-send traffic; `0` removes the bound | `1048576` |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | Standard proxy environment used when relay proxy mode is enabled | - |
 | `KUBECONFIG` | Path to kubeconfig file | In-cluster config |
 
