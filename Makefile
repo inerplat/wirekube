@@ -1,6 +1,6 @@
 IMG ?= inerplat/wirekube
 CHARON_IMG ?= $(IMG)-charon
-VERSION ?= v0.0.22-dev.1
+VERSION ?= v0.0.23-dev.1
 
 GO = go
 
