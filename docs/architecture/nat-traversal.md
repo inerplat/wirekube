@@ -152,6 +152,7 @@ The agent evaluates the NAT type of both sides to select the optimal strategy:
 | Cone | Cone | Direct probe via STUN endpoints (high success rate) |
 | Cone | Symmetric | Probe with cone's stable endpoint; symmetric peer's keepalive opens pinhole |
 | Symmetric | Cone | Probe peer's stable endpoint; our NAT creates mapping for response |
+| Symmetric | Cone that filters by port | Hole punching (automatic), relay until it succeeds |
 | Symmetric | Symmetric | Birthday attack (if enabled) or relay fallback |
 
 #### Same-NAT Detection
@@ -162,6 +163,40 @@ internal host. WireKube detects this by comparing STUN-discovered IPs and
 switches to the peer's `host` candidate (internal LAN IP) for direct
 communication. If the host candidate probe fails (e.g., peers are in different
 VPCs sharing a NAT gateway), it falls back to relay.
+
+#### Hole Punching (Symmetric ↔ Cone)
+
+Most home routers keep one external port per socket but only admit packets from
+an address and port they have already sent to. An ordinary probe from a
+symmetric-NAT peer fails against such a router: the peer's external port is
+chosen per destination, so neither side knows it, and the router drops the
+packet that would reveal it. Reporting the port through the relay does not help,
+because the port the relay sees is a different one.
+
+The agents recognise such a pair from the NAT types they detect and search for
+the port together. Nothing has to be enabled:
+
+1. The symmetric side opens 256 sockets, asks the cone side over the relay to
+   open its filter, and pings the cone side's endpoint from all of them.
+2. The cone side pings 1,024 random ports on the symmetric side's address from
+   its WireGuard socket, and another 1,024 if nothing matched.
+3. The first socket that hears back becomes the direct path for that peer. One
+   round matches about 98% of the time.
+
+The relay carries traffic throughout, and the path is promoted to direct only
+once packets arrive on it. A search starts only for a peer that ordinary probes
+have not reached, and one that leads nowhere is repeated after one minute, then
+at doubling intervals up to 30 minutes. The symmetric side always uses local
+ports 21000–21255 when they are free, so a NAT that still remembers the previous
+mapping reconnects after an agent restart without a new search.
+
+If a NAT gateway mistakes the search for a port scan, annotate that node's
+WireKubePeer with `wirekube.io/birthday-attack: disabled` to keep the node out
+of it. `natTraversal.birthdayAttack` does not affect this search.
+
+This needs agents on both nodes that support it, but no relay upgrade. If the
+cone side's router can forward UDP 51822 to the node, prefer that: an ordinary
+probe then succeeds and no search is needed.
 
 #### Birthday Attack (Symmetric ↔ Symmetric)
 

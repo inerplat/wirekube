@@ -569,12 +569,13 @@ func (a *Agent) startICECheck(ctx context.Context, peer *wirekubev1alpha1.WireKu
 	peerNAT := peer.Status.NATType
 	myNAT := a.detectedNATType
 
-	// Port-restricted cone ↔ Symmetric: direct P2P is impossible.
+	// Port-restricted cone ↔ Symmetric: an ordinary probe cannot work.
 	// Symmetric NAT allocates a new port for each destination, so the reply
 	// comes from a port that port-restricted cone NAT hasn't opened a filter
 	// for. Neither side can complete the handshake — skip probe entirely.
+	// Hole punching (punch.go) runs independently of this state.
 	if isPortRestrictedSymmetricPair(myNAT, peerNAT) {
-		a.log.Info("port-restricted-cone↔symmetric — direct P2P impossible, staying on relay permanently", "peer", peer.Name)
+		a.log.Info("port-restricted-cone↔symmetric — ordinary probes cannot work, on relay until hole punching connects the pair", "peer", peer.Name)
 		state.State = iceStateFailed
 		a.setICEState(peer.Name, state)
 		return
@@ -631,7 +632,7 @@ func (a *Agent) startICECheck(ctx context.Context, peer *wirekubev1alpha1.WireKu
 }
 
 // isPortRestrictedSymmetricPair returns true when one side is port-restricted
-// cone and the other is symmetric. Direct P2P is impossible for this combination:
+// cone and the other is symmetric. Ordinary probes fail for this combination:
 // symmetric NAT maps each destination to a new source port, so the port-restricted
 // cone NAT never has a matching filter entry for the reply.
 func isPortRestrictedSymmetricPair(myNAT, peerNAT string) bool {
@@ -663,8 +664,8 @@ func isStableDirectNAT(natType string) bool {
 // peer to relay-only transport and suppress further probing.
 //
 // Permanent-relay conditions:
-//   - port-restricted cone ↔ symmetric: structurally impossible (no birthday
-//     workaround helps because port-restricted cone won't pass the reply).
+//   - port-restricted cone ↔ symmetric: ordinary probes cannot work. Hole
+//     punching (punch.go) lifts the pin when it finds a path.
 //   - symmetric ↔ symmetric WITH birthday attack disabled: opt-out by config.
 //   - symmetric ↔ symmetric WITH birthday attack enabled AND already attempted
 //     and failed: best effort exhausted.

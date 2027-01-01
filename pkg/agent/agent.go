@@ -133,6 +133,8 @@ type Agent struct {
 	// completing in the same sync interval; a full buffer only blocks the
 	// background goroutine until the next drain (it never drops or leaks).
 	birthdayCh chan birthdayOutcome
+	// punch tracks hole punching for pairs with one symmetric NAT (punch.go).
+	punch punchState
 	// gwState tracks gateway configuration when this node serves as a VGW.
 	gwState *gatewayState
 	// ipsec is nil unless EnableIPsec was called.
@@ -254,6 +256,10 @@ func NewAgent(log logr.Logger, k8sClient client.Client, wgMgr wireguard.WGEngine
 		probeForced:          make(map[string]bool),
 		peerTrafficSnapshots: make(map[string]peerTrafficSnapshot),
 		peerMetricLabels:     make(map[string]struct{}),
+		punch:                newPunchState(),
+	}
+	if hp, ok := wgMgr.(holePuncher); ok {
+		hp.SetPunchRequestHandler(a.enqueuePunchRequest)
 	}
 	a.localPrefixes = func() ([]netip.Prefix, error) { return wireguard.LocalLinkPrefixes(wgMgr.InterfaceName()) }
 	a.neighbors = func() ([]wireguard.NeighborEntry, error) { return wireguard.NeighborsOnLinks(wgMgr.InterfaceName()) }
@@ -332,6 +338,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			if err := a.sync(ctx); err != nil {
 				a.log.Error(err, "sync error")
 			}
+		case pubKey := <-a.punch.requests:
+			a.handlePunchRequest(ctx, pubKey)
+		case r := <-a.punch.results:
+			a.applyPunchResult(ctx, r)
 		}
 	}
 }
@@ -1295,6 +1305,9 @@ func (a *Agent) sync(ctx context.Context) error {
 	// superseded by whatever PathMonitor.Evaluate returns here.
 	a.driveTransportMode(remotePeerNames, remotePeers, statsByKey)
 
+	// After driveTransportMode, so the decision sees this cycle's path modes.
+	a.maybeStartPunch(ctx, peerList, statsByKey)
+
 	// Publish status after ICE transitions so Status.Connections and Connected
 	// reflect the current path choice instead of the pre-failover snapshot.
 	if err := a.updateOwnStatus(ctx, myPeerName, remotePeerNames, remotePeers, statsByKey); err != nil {
@@ -1825,7 +1838,7 @@ func (a *Agent) driveTransportMode(
 			wgAlive = !s.LastHandshake.IsZero() && now.Sub(s.LastHandshake) < wgSessionAliveWindow
 		}
 		var mode PathMode
-		if a.relayMode == relayModeAlways {
+		if a.relayMode == relayModeAlways || a.punchedPathMissing(name, peer.Spec.PublicKey) {
 			mode = a.pathMonitor.ForceRelay(name, peer.Spec.PublicKey, wgAlive)
 		} else {
 			mode = a.pathMonitor.Evaluate(name, peer.Spec.PublicKey, false, wgAlive)
@@ -1874,6 +1887,7 @@ func (a *Agent) driveTransportMode(
 		// PathMonitor made. ICE paths still write relayedPeers directly,
 		// but this assignment happens at the end of every sync tick and
 		// therefore wins, collapsing the old racing-writers problem.
+		a.notePunchMode(name, peer.Spec.PublicKey, mode)
 		if mode == PathModeRelay && !dormant {
 			a.relayedPeers[name] = true
 		} else {
@@ -1882,6 +1896,7 @@ func (a *Agent) driveTransportMode(
 	}
 	// Forget state for peers that disappeared.
 	a.pathMonitor.ForgetMissing(peerNames)
+	a.forgetMissingPunchPeers(peers)
 	for name := range a.dormantPeers {
 		if _, ok := peers[name]; !ok {
 			delete(a.dormantPeers, name)

@@ -4,6 +4,7 @@ package wireguard
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -48,6 +49,11 @@ type UserspaceEngine struct {
 	// ext serves those peers; nil while this node serves none. It is read
 	// from the relay delivery goroutine, hence atomic.
 	ext atomic.Pointer[ExternalIngress]
+	// punchHandler outlives the bind, which is recreated with the interface.
+	punchHandler func(pubKeyB64 string)
+	// punchBind is the current bind for the punch methods, which run on
+	// background goroutines while bind itself belongs to the agent's.
+	punchBind atomic.Pointer[WireKubeBind]
 
 	preferredSrc net.IP
 	linkIndex    int
@@ -147,12 +153,19 @@ func (u *UserspaceEngine) EnsureInterface() error {
 	// IpcSet+Up() after the bind is properly initialized.
 
 	// Create wireguard-go device on the TUN (link stays down until Configure).
-	u.bind = NewWireKubeBind()
-	u.bind.SetHeartbeatConfig(u.keyPair, u.mtu)
+	u.bind = u.newBind()
 	u.split = newSplitTUN(u.tunDev)
 	u.wgDev = device.NewDevice(u.split, u.bind, u.log)
 
 	return nil
+}
+
+func (u *UserspaceEngine) newBind() *WireKubeBind {
+	b := NewWireKubeBind()
+	b.SetHeartbeatConfig(u.keyPair, u.mtu)
+	b.SetPunchRequestHandler(u.punchHandler)
+	u.punchBind.Store(b)
+	return b
 }
 
 // attachExistingTUN reopens an existing TUN device by name and creates a new
@@ -194,8 +207,7 @@ func (u *UserspaceEngine) attachExistingTUN() error {
 	setRpFilterForIface(u.ifaceName)
 	disableXfrmForIface(u.ifaceName)
 
-	u.bind = NewWireKubeBind()
-	u.bind.SetHeartbeatConfig(u.keyPair, u.mtu)
+	u.bind = u.newBind()
 	u.split = newSplitTUN(u.tunDev)
 	u.wgDev = device.NewDevice(u.split, u.bind, u.log)
 	return nil
@@ -713,6 +725,52 @@ func (u *UserspaceEngine) MarkBimodalHint(srcPubKey [32]byte) {
 	if u.bind != nil {
 		u.bind.MarkBimodalHint(srcPubKey)
 	}
+}
+
+// SetPunchRequestHandler registers the callback for peers asking this node to
+// open its NAT filter. Call it before EnsureInterface.
+func (u *UserspaceEngine) SetPunchRequestHandler(fn func(pubKeyB64 string)) {
+	u.punchHandler = fn
+	if b := u.punchBind.Load(); b != nil {
+		b.SetPunchRequestHandler(fn)
+	}
+}
+
+// PunchSymmetric and the methods below expose the bind's hole punching; see
+// punch.go.
+func (u *UserspaceEngine) PunchSymmetric(ctx context.Context, pubKey string, remote netip.AddrPort) (*PunchedPath, error) {
+	b := u.punchBind.Load()
+	if b == nil {
+		return nil, errPunchNotReady
+	}
+	return b.PunchSymmetric(ctx, pubKey, remote)
+}
+
+func (u *UserspaceEngine) PunchCone(ctx context.Context, pubKey string, peerIP netip.Addr) (netip.AddrPort, error) {
+	b := u.punchBind.Load()
+	if b == nil {
+		return netip.AddrPort{}, errPunchNotReady
+	}
+	return b.PunchCone(ctx, pubKey, peerIP)
+}
+
+func (u *UserspaceEngine) AdoptPunchedPath(pubKey string, p *PunchedPath) error {
+	b := u.punchBind.Load()
+	if b == nil {
+		p.Close()
+		return errPunchNotReady
+	}
+	return b.AdoptPunchedPath(pubKey, p)
+}
+
+func (u *UserspaceEngine) DropPunchedPath(pubKey string) bool {
+	b := u.punchBind.Load()
+	return b != nil && b.DropPunchedPath(pubKey)
+}
+
+func (u *UserspaceEngine) HasPunchedPath(pubKey string) bool {
+	b := u.punchBind.Load()
+	return b != nil && b.HasPunchedPath(pubKey)
 }
 
 // currentPeerKeys returns the hex-encoded public keys of all current peers.

@@ -237,6 +237,15 @@ type PeerPath struct {
 	// dualCopyBucket rate-limits the optional relay copies of a dual-send, in
 	// bytes; see dualCopyBytesPerSec.
 	dualCopyBucket tokenBucket
+
+	// punched, when set, replaces the shared socket as this peer's direct leg
+	// (see punch.go).
+	punched atomic.Pointer[PunchedPath]
+	// punchWait is set while a cone-side punch for this peer is running.
+	punchWait atomic.Pointer[punchWaiter]
+	// lastPunchPort is the peer's external port from the last cone-side punch
+	// that worked, tried first by the next one.
+	lastPunchPort atomic.Uint32
 }
 
 // pendingPing is one outstanding heartbeat ping awaiting its pong.
@@ -368,6 +377,8 @@ type WireKubeBind struct {
 	mu   sync.Mutex
 	udp4 *net.UDPConn
 	port uint16
+	// mark is the fwmark last set through SetMark, for sockets opened later.
+	mark uint32
 
 	// pathTable maps peer public key (base64 string) to *PeerPath.
 	// Consulted by Send to route via direct UDP or relay.
@@ -390,6 +401,10 @@ type WireKubeBind struct {
 	relay      RelayTransport
 	relayCh    chan RelayPacket
 	relayClose chan struct{}
+	// punchCh carries packets from punched sockets to the relay's ReceiveFunc,
+	// since wireguard-go fixes the set of ReceiveFuncs at Open.
+	punchCh      chan punchedPacket
+	punchHandler atomic.Pointer[func(pubKeyB64 string)]
 
 	// Heartbeat state. hbConfig is read lock-free by the receive path and the
 	// scheduler; hbStop/hbDone belong to the current socket generation and
@@ -525,6 +540,7 @@ func (b *WireKubeBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if b.relay != nil {
 		b.relayCh = make(chan RelayPacket, 256)
 		b.relayClose = make(chan struct{})
+		b.punchCh = make(chan punchedPacket, 64)
 		fns = append(fns, b.makeRelayReceiveFunc())
 		log.Printf("[bind] Open: relay ReceiveFunc created (port=%d, fns=%d)", b.port, len(fns))
 	} else {
@@ -697,7 +713,12 @@ func (b *WireKubeBind) Close() error {
 		close(b.relayClose)
 		b.relayClose = nil
 		b.relayCh = nil
+		b.punchCh = nil
 	}
+	b.pathTable.Range(func(_, value any) bool {
+		value.(*PeerPath).dropPunched()
+		return true
+	})
 
 	err := b.udp4.Close()
 	b.udp4 = nil
@@ -720,6 +741,7 @@ func (b *WireKubeBind) Close() error {
 // SetMark sets SO_MARK on the UDP socket for policy routing (fwmark).
 func (b *WireKubeBind) SetMark(mark uint32) error {
 	b.mu.Lock()
+	b.mark = mark
 	c := b.udp4
 	b.mu.Unlock()
 
@@ -996,6 +1018,14 @@ func (b *WireKubeBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 	}
 
+	// A punched socket's NAT mapping only exists towards its own remote, so
+	// the two are used together or not at all.
+	if pp != nil {
+		if p := pp.punched.Load(); p != nil {
+			c, dst = p.conn, p.remote
+		}
+	}
+
 	// Still no usable UDP destination → relay only.
 	if wkep.peerKey != zeroKey && dst.Port() == 0 {
 		sendDirect = false
@@ -1263,6 +1293,7 @@ func (b *WireKubeBind) ForgetPeer(pubKeyB64 string) {
 	}
 	pp := v.(*PeerPath)
 	pp.forgotten.Store(true)
+	pp.dropPunched()
 	pp.learnedAddrMu.Lock()
 	learned := pp.learnedAddr
 	pp.learnedAddr = netip.AddrPort{}
@@ -1600,10 +1631,11 @@ func (b *WireKubeBind) handleHeartbeat(udpConn *net.UDPConn, frame []byte, src n
 			pp.authFail.Add(1)
 			return
 		}
-		if skew := nowNs - hdr.SentAt; skew > heartbeatSentAtSkewNs || skew < -heartbeatSentAtSkewNs {
+		if !heartbeatSentAtFresh(hdr.SentAt, nowNs) {
 			pp.replayDrop.Add(1)
 			return
 		}
+		pp.notePunchPing(src)
 		// Global cap first: consuming the per-peer token before checking it
 		// would let a saturated global drain every peer's bucket, so the
 		// backlog would outlive the flood that caused it.
@@ -1713,7 +1745,10 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 		if k == nil {
 			return true
 		}
-		dst := pp.heartbeatAddr(nowNs)
+		out, dst := udpConn, pp.heartbeatAddr(nowNs)
+		if p := pp.punched.Load(); p != nil {
+			out, dst = p.conn, p.remote
+		}
 		if !dst.IsValid() {
 			return true
 		}
@@ -1741,7 +1776,7 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 			SentAt:   nowNs,
 			Sender:   cfg.kp.Public,
 		}, k[:])
-		if _, err := udpConn.WriteToUDPAddrPort(ping, dst); err != nil {
+		if _, err := out.WriteToUDPAddrPort(ping, dst); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -1800,6 +1835,11 @@ func (b *WireKubeBind) heartbeatTick(udpConn *net.UDPConn) error {
 // bind's relay channel. Called by the relay pool's handleData callback.
 // Non-blocking: drops the packet if the channel is full.
 func (b *WireKubeBind) DeliverRelayPacket(pkt RelayPacket) {
+	if !pkt.ExternalSource.Valid && hasHeartbeatMagic(pkt.Payload) {
+		b.handleRelayControl(pkt)
+		return
+	}
+
 	b.mu.Lock()
 	ch := b.relayCh
 	b.mu.Unlock()
@@ -1854,9 +1894,15 @@ func relaySyntheticAddrFor(peerKey [32]byte) netip.AddrPort {
 func (b *WireKubeBind) makeRelayReceiveFunc() conn.ReceiveFunc {
 	// Captured here because Close sets the fields to nil, and receiving from a
 	// nil channel blocks forever.
-	relayCh, relayClose := b.relayCh, b.relayClose
+	relayCh, relayClose, punchCh := b.relayCh, b.relayClose, b.punchCh
 	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		select {
+		case pkt := <-punchCh:
+			// Direct traffic keeps its real source; see makeReceiveFunc.
+			sizes[0] = copy(packets[0], (*pkt.buf)[:pkt.n])
+			punchBufPool.Put(pkt.buf)
+			eps[0] = &WireKubeEndpoint{dst: pkt.src, relayPeerKey: relayPeerKey{peerKey: pkt.peerKey}}
+			return 1, nil
 		case pkt := <-relayCh:
 			n := copy(packets[0], pkt.Payload)
 			sizes[0] = n
