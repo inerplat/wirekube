@@ -1570,7 +1570,7 @@ func (a *Agent) reflectNATEndpoints(ctx context.Context, peerList *wirekubev1alp
 				// for this peer's WireGuard socket (e.g. when STUN couldn't bind to the WG
 				// port during a preserved-interface restart and substituted listenPort).
 				// Allow the update so future probes use the correct port.
-				if p.Status.NATType != "cone" {
+				if !isConeNAT(p.Status.NATType) {
 					continue
 				}
 			}
