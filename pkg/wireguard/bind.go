@@ -1852,9 +1852,12 @@ func relaySyntheticAddrFor(peerKey [32]byte) netip.AddrPort {
 // agent-owned path table, so a peer sitting at the synthetic still sends on both
 // legs while in Warm.
 func (b *WireKubeBind) makeRelayReceiveFunc() conn.ReceiveFunc {
+	// Captured here because Close sets the fields to nil, and receiving from a
+	// nil channel blocks forever.
+	relayCh, relayClose := b.relayCh, b.relayClose
 	return func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 		select {
-		case pkt := <-b.relayCh:
+		case pkt := <-relayCh:
 			n := copy(packets[0], pkt.Payload)
 			sizes[0] = n
 			if pkt.ExternalSource.Valid {
@@ -1882,7 +1885,7 @@ func (b *WireKubeBind) makeRelayReceiveFunc() conn.ReceiveFunc {
 				relayPeerKey: relayPeerKey{peerKey: pkt.SrcKey},
 			}
 			return 1, nil
-		case <-b.relayClose:
+		case <-relayClose:
 			return 0, net.ErrClosed
 		}
 	}
