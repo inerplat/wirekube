@@ -8,6 +8,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/vishvananda/netlink"
@@ -321,25 +323,49 @@ func ruleExists(target *netlink.Rule) bool {
 	return false
 }
 
-// setRpFilterForIface sets rp_filter=2 (loose mode) on the given interface
-// AND on "all". Linux uses max(conf/all, conf/<iface>) as the effective value,
-// so "all" must also be loosened — otherwise strict rp_filter on "all" overrides
-// the per-interface setting. Without this, relay TCP packets arriving on eth0
-// from cross-VPC peers are dropped because the reverse path resolves through
-// the WireGuard routing table (wire_kube), not eth0.
+// setRpFilterForIface puts the WireGuard interface in loose reverse-path mode
+// and relaxes every interface that is strict. Replies to relay traffic arriving
+// on eth0 from cross-VPC peers resolve through the WireGuard table instead of
+// eth0, so a strict eth0 drops that traffic.
+//
+// Interfaces at 0, including "all", are left alone: the effective value is
+// max(conf/all, conf/<iface>), and even loose mode drops traffic from pod
+// interfaces that have no IPv4 address.
 func setRpFilterForIface(ifaceName string) {
-	for _, iface := range []string{ifaceName, "all"} {
-		paths := []string{
-			fmt.Sprintf("/host/proc/sys/net/ipv4/conf/%s/rp_filter", iface),
-			fmt.Sprintf("/proc/sys/net/ipv4/conf/%s/rp_filter", iface),
-		}
-		for _, path := range paths {
-			if err := os.WriteFile(path, []byte("2"), 0644); err == nil {
-				log.Printf("[wireguard] rp_filter=2 set on %s\n", iface)
-				break
-			}
+	for _, root := range []string{"/host/proc/sys/net/ipv4/conf", "/proc/sys/net/ipv4/conf"} {
+		if relaxRpFilter(root, ifaceName) == nil {
+			return
 		}
 	}
+	log.Printf("[wireguard] warning: could not set rp_filter on %s\n", ifaceName)
+}
+
+// relaxRpFilter applies setRpFilterForIface to one sysctl tree. The error
+// covers ifaceName only; other interfaces can disappear while it runs.
+func relaxRpFilter(root, ifaceName string) error {
+	if err := os.WriteFile(filepath.Join(root, ifaceName, "rp_filter"), []byte("2"), 0644); err != nil {
+		return err
+	}
+	log.Printf("[wireguard] rp_filter=2 set on %s\n", ifaceName)
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		log.Printf("[wireguard] warning: listing interfaces for rp_filter: %v\n", err)
+		return nil
+	}
+	for _, e := range entries {
+		path := filepath.Join(root, e.Name(), "rp_filter")
+		// "default" only seeds future interfaces, which are not ours to decide.
+		if v, err := os.ReadFile(path); e.Name() == "default" || err != nil || strings.TrimSpace(string(v)) != "1" {
+			continue
+		}
+		if err := os.WriteFile(path, []byte("2"), 0644); err != nil {
+			log.Printf("[wireguard] warning: relaxing strict rp_filter on %s: %v\n", e.Name(), err)
+			continue
+		}
+		log.Printf("[wireguard] rp_filter relaxed from strict to loose on %s\n", e.Name())
+	}
+	return nil
 }
 
 // disableXfrmForIface disables xfrm (IPSec) policy matching on the given
